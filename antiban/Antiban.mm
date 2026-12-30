@@ -1,6 +1,7 @@
 #import "Antiban.h"
 #import "Fishhook.h"
 
+#import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -241,6 +242,7 @@ static FILE *hook_fopen(const char *path, const char *mode) {
 // 4. IL2CPP Antihack methodPointer patching
 // ---------------------------------------------------------------------------
 typedef void *(*il2cpp_domain_get_t)(void);
+typedef void *(*il2cpp_thread_attach_t)(void *domain);
 typedef const void **(*il2cpp_domain_get_assemblies_t)(const void *domain, size_t *size);
 typedef const void *(*il2cpp_assembly_get_image_t)(const void *assembly);
 typedef void *(*il2cpp_class_from_name_t)(const void *image, const char *namespaze, const char *name);
@@ -299,6 +301,7 @@ static void applyIl2CppAntiban(void) {
     if (g_il2cppHooked) return;
 
     auto domain_get = (il2cpp_domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    auto thread_attach = (il2cpp_thread_attach_t)dlsym(RTLD_DEFAULT, "il2cpp_thread_attach");
     auto get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
     auto get_image = (il2cpp_assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
     auto class_from_name = (il2cpp_class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
@@ -311,6 +314,7 @@ static void applyIl2CppAntiban(void) {
 
     void *domain = domain_get();
     if (!domain) return;
+    if (thread_attach) thread_attach(domain);
 
     size_t count = 0;
     const void **assemblies = get_assemblies(domain, &count);
@@ -391,12 +395,20 @@ void AntibanInit(void) {
         };
         antiban_rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
 
-        // Poll briefly until UnityFramework finishes il2cpp_init, then patch antihack methods.
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-            for (int attempt = 0; attempt < 200 && !g_il2cppHooked; attempt++) {
-                applyIl2CppAntiban();
-                if (!g_il2cppHooked) usleep(50000);
-            }
+        // Wait on main queue until UIApplication is active (Unity & il2cpp_init complete), then patch safely.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __block int attempts = 0;
+            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                attempts++;
+                if (g_il2cppHooked || attempts > 60) {
+                    [timer invalidate];
+                    return;
+                }
+                if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                    applyIl2CppAntiban();
+                    if (g_il2cppHooked) [timer invalidate];
+                }
+            }];
         });
     });
 }
