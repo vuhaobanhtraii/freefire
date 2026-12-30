@@ -7,10 +7,10 @@
 #include <mach/mach.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 
 typedef struct mach_header_64 mach_header_t;
 typedef struct segment_command_64 segment_command_t;
+typedef struct section_t_unused { int dummy; } section_t_unused;
 typedef struct section_64 section_t;
 typedef struct nlist_64 nlist_t;
 
@@ -21,6 +21,17 @@ struct rebindings_entry {
 };
 
 static struct rebindings_entry *_rebindings_head = NULL;
+
+static int is_target_image_name(const char *fname) {
+    if (!fname) return 0;
+    size_t len = strlen(fname);
+    const char *t1 = "/UnityFramework";
+    const char *t2 = "/FreeFireVN";
+    size_t l1 = strlen(t1), l2 = strlen(t2);
+    if (len >= l1 && strcmp(fname + len - l1, t1) == 0) return 1;
+    if (len >= l2 && strcmp(fname + len - l2, t2) == 0) return 1;
+    return 0;
+}
 
 static int prepend_rebindings(struct rebindings_entry **head,
                               struct antiban_rebinding rebindings[],
@@ -63,12 +74,16 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
             for (size_t j = 0; j < cur->rebindings_nel; j++) {
                 if (strcmp(&symbol_name[1], cur->rebindings[j].name) == 0) {
                     if (cur->rebindings[j].replaced != NULL &&
+                        *(cur->rebindings[j].replaced) == NULL &&
                         indirect_symbol_bindings[i] != cur->rebindings[j].replacement) {
                         *(cur->rebindings[j].replaced) = indirect_symbol_bindings[i];
                     }
-                    uintptr_t page_start = ((uintptr_t)&indirect_symbol_bindings[i]) & ~(uintptr_t)(PAGE_SIZE - 1);
-                    mprotect((void *)page_start, PAGE_SIZE, PROT_READ | PROT_WRITE);
-                    indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
+                    vm_address_t page_start = (vm_address_t)((uintptr_t)&indirect_symbol_bindings[i] & ~(uintptr_t)(vm_page_size - 1));
+                    kern_return_t kr = vm_protect(mach_task_self(), page_start, vm_page_size, FALSE,
+                                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                    if (kr == KERN_SUCCESS) {
+                        indirect_symbol_bindings[i] = cur->rebindings[j].replacement;
+                    }
                     goto symbol_loop;
                 }
             }
@@ -81,8 +96,9 @@ static void perform_rebinding_with_section(struct rebindings_entry *rebindings,
 static void rebind_symbols_for_image(struct rebindings_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
+    if (!header || header->magic != MH_MAGIC_64) return;
     Dl_info info;
-    if (dladdr(header, &info) == 0) return;
+    if (dladdr(header, &info) == 0 || !is_target_image_name(info.dli_fname)) return;
 
     segment_command_t *cur_seg_cmd;
     segment_command_t *linkedit_segment = NULL;

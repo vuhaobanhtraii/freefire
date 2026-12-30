@@ -316,35 +316,13 @@ static void applyIl2CppAntiban(void) {
     const void **assemblies = get_assemblies(domain, &count);
     if (!assemblies || count == 0) return;
 
-    bool patchedAny = false;
+    bool foundEventLogger = false;
     for (size_t i = 0; i < count; i++) {
         const void *img = get_image(assemblies[i]);
         if (!img) continue;
 
-        if (void *c = class_from_name(img, "ffantihack", "AntihackSDKManager")) {
-            patchClassMethods(c, get_methods, get_method_name, false);
-            patchedAny = true;
-        }
-        if (void *c = class_from_name(img, "ffantihack", "GGP")) {
-            patchClassMethods(c, get_methods, get_method_name, false);
-            patchedAny = true;
-        }
-        if (void *c = class_from_name(img, "message", "C2S_RUDP_SendFFANTIHACKInfo_Req")) {
-            patchClassMethods(c, get_methods, get_method_name, false);
-        }
-        if (void *c = class_from_name(img, "message", "C2S_RUDP_FFANTIHACKInfoExtra_Req")) {
-            patchClassMethods(c, get_methods, get_method_name, false);
-        }
-        if (void *c = class_from_name(img, "tcp", "GinClientVerifyAppAttestReq")) {
-            patchClassMethods(c, get_methods, get_method_name, false);
-        }
-        if (void *c = class_from_name(img, "GCommon", "VerInfoIntegrity")) {
-            patchClassMethods(c, get_methods, get_method_name, true);
-        }
-        if (void *c = class_from_name(img, "COW.Gameplay.UGC", "UGCLocalColliderIntegrityValidator")) {
-            patchClassMethods(c, get_methods, get_method_name, true);
-        }
         if (void *c = class_from_name(img, "COW", "EventLogger")) {
+            foundEventLogger = true;
             void *iter = NULL;
             const void *m = NULL;
             while ((m = get_methods(c, &iter)) != NULL) {
@@ -360,7 +338,7 @@ static void applyIl2CppAntiban(void) {
         }
     }
 
-    if (patchedAny) {
+    if (foundEventLogger) {
         g_il2cppHooked = true;
     }
 }
@@ -382,6 +360,20 @@ void AntibanInit(void) {
                 strncpy(g_selfImageName, selfInfo.dli_fname, sizeof(g_selfImageName) - 1);
             }
         }
+
+        // Resolve original symbols first so orig_* are always valid before any rebind.
+        orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
+        orig_dyld_get_image_name = (const char *(*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+        orig_dyld_get_image_header = (const struct mach_header *(*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_header");
+        orig_dyld_get_image_vmaddr_slide = (intptr_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_vmaddr_slide");
+        orig_dyld_register_func_for_add_image = (void (*)(void (*)(const struct mach_header *, intptr_t)))dlsym(RTLD_DEFAULT, "_dyld_register_func_for_add_image");
+        orig_dladdr = (int (*)(const void *, Dl_info *))dlsym(RTLD_DEFAULT, "dladdr");
+        orig_sysctl = (int (*)(int *, u_int, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctl");
+        orig_task_get_exception_ports = (kern_return_t (*)(task_t, exception_mask_t, exception_mask_array_t, mach_msg_type_number_t *, exception_handler_array_t, exception_behavior_array_t, exception_flavor_array_t))dlsym(RTLD_DEFAULT, "task_get_exception_ports");
+        orig_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "stat");
+        orig_lstat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "lstat");
+        orig_access = (int (*)(const char *, int))dlsym(RTLD_DEFAULT, "access");
+        orig_fopen = (FILE *(*)(const char *, const char *))dlsym(RTLD_DEFAULT, "fopen");
 
         struct antiban_rebinding rebinds[] = {
             {"_dyld_image_count", (void *)hook_dyld_image_count, (void **)&orig_dyld_image_count},

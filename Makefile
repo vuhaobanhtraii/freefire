@@ -12,4 +12,5 @@ FFVN1135_FILES = antiban/Fishhook.c antiban/Antiban.mm Esp_Full.mm menu.mm AppLa
 FFVN1135_FRAMEWORKS = UIKit Foundation QuartzCore CoreGraphics CoreText Metal MetalKit
 FFVN1135_CCFLAGS = -std=c++17 -fno-rtti -fvisibility=hidden -fstack-protector-strong -DNDEBUG
 FFVN1135_CFLAGS = -fobjc-arc -I. -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-value -Wno-unused-function
+FFVN1135_LDFLAGS = -Wl,-install_name,@rpath/FFVN1135.dylib
 include $(THEOS_MAKE_PATH)/library.mk
