@@ -344,6 +344,20 @@ static void applyIl2CppAntiban(void) {
         if (void *c = class_from_name(img, "COW.Gameplay.UGC", "UGCLocalColliderIntegrityValidator")) {
             patchClassMethods(c, get_methods, get_method_name, true);
         }
+        if (void *c = class_from_name(img, "COW", "EventLogger")) {
+            void *iter = NULL;
+            const void *m = NULL;
+            while ((m = get_methods(c, &iter)) != NULL) {
+                const char *mname = get_method_name(m);
+                if (!mname) continue;
+                if (strcmp(mname, "LogReportCheat") == 0 ||
+                    strcmp(mname, "LogReportCheatInHistory") == 0 ||
+                    strcmp(mname, "SendEventTypeHackClientFix") == 0) {
+                    struct RawMethodInfo *rm = (struct RawMethodInfo *)m;
+                    if (rm->methodPointer) rm->methodPointer = (void *)stub_ret_void;
+                }
+            }
+        }
     }
 
     if (patchedAny) {

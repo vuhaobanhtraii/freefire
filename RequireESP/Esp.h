@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "./load/globals.h"
+#include "../antiban/Antiban.h"
 #include "Offsets.hpp"
 #include "ManagedCall.h"
 #include "PlayerDictionary.h"
@@ -701,6 +702,7 @@ void DrawEsp() {
 }
 
 void AimbotRun() {
+    if (!AntibanIsReady()) return;
     ImDrawList* drawList = ImGui::GetBackgroundDrawList();
 
     CGFloat screenWidth = [UIScreen mainScreen].bounds.size.width;
@@ -788,7 +790,10 @@ void AimbotRun() {
 
         Quaternion aimRot = GetRotationToLocation(targetPos, 0.0f, CameraMain(LocalPlayer));
         Quaternion currentRot = OB56::call<Quaternion>(Offsets::GetAimRotation,LocalPlayer);
-        Quaternion finalRot = Quaternion::Lerp(currentRot, aimRot, AimSpeed);
+        float safeSpeed = AimSpeed;
+        if (safeSpeed < 0.05f) safeSpeed = 0.05f;
+        if (safeSpeed > 0.85f) safeSpeed = 0.85f;
+        Quaternion finalRot = Quaternion::Lerp(currentRot, aimRot, safeSpeed);
 
         bool scoped = get_IsSighting(LocalPlayer);
         bool firing = get_IsFiring(LocalPlayer);
