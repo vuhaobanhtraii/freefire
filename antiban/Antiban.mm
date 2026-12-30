@@ -235,31 +235,6 @@ static const char **hook_objc_copyImageNames(unsigned int *outCount) {
     return filtered;
 }
 
-static int stub_ptrace_noop(int request, pid_t pid, caddr_t addr, int data) {
-    return 0;
-}
-
-static void *hook_dlsym(void *handle, const char *symbol) {
-    if (symbol) {
-        if (strcmp(symbol, "_dyld_image_count") == 0) return (void *)hook_dyld_image_count;
-        if (strcmp(symbol, "_dyld_get_image_name") == 0) return (void *)hook_dyld_get_image_name;
-        if (strcmp(symbol, "_dyld_get_image_header") == 0) return (void *)hook_dyld_get_image_header;
-        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return (void *)hook_dyld_get_image_vmaddr_slide;
-        if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0) return (void *)hook_dyld_register_func_for_add_image;
-        if (strcmp(symbol, "dladdr") == 0) return (void *)hook_dladdr;
-        if (strcmp(symbol, "objc_copyImageNames") == 0) return (void *)hook_objc_copyImageNames;
-        if (strcmp(symbol, "sysctl") == 0) return (void *)hook_sysctl;
-        if (strcmp(symbol, "sysctlbyname") == 0) return (void *)hook_sysctlbyname;
-        if (strcmp(symbol, "task_get_exception_ports") == 0) return (void *)hook_task_get_exception_ports;
-        if (strcmp(symbol, "stat") == 0) return (void *)hook_stat;
-        if (strcmp(symbol, "lstat") == 0) return (void *)hook_lstat;
-        if (strcmp(symbol, "access") == 0) return (void *)hook_access;
-        if (strcmp(symbol, "fopen") == 0) return (void *)hook_fopen;
-        if (strcmp(symbol, "ptrace") == 0) return (void *)stub_ptrace_noop;
-    }
-    return orig_dlsym ? orig_dlsym(handle, symbol) : NULL;
-}
-
 static kern_return_t hook_task_get_exception_ports(task_t task, exception_mask_t exception_mask,
                                                    exception_mask_array_t masks, mach_msg_type_number_t *masksCnt,
                                                    exception_handler_array_t old_handlers,
@@ -304,6 +279,31 @@ static FILE *hook_fopen(const char *path, const char *mode) {
         return NULL;
     }
     return orig_fopen ? orig_fopen(path, mode) : NULL;
+}
+
+static int stub_ptrace_noop(int request, pid_t pid, caddr_t addr, int data) {
+    return 0;
+}
+
+static void *hook_dlsym(void *handle, const char *symbol) {
+    if (symbol) {
+        if (strcmp(symbol, "_dyld_image_count") == 0) return (void *)hook_dyld_image_count;
+        if (strcmp(symbol, "_dyld_get_image_name") == 0) return (void *)hook_dyld_get_image_name;
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) return (void *)hook_dyld_get_image_header;
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return (void *)hook_dyld_get_image_vmaddr_slide;
+        if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0) return (void *)hook_dyld_register_func_for_add_image;
+        if (strcmp(symbol, "dladdr") == 0) return (void *)hook_dladdr;
+        if (strcmp(symbol, "objc_copyImageNames") == 0) return (void *)hook_objc_copyImageNames;
+        if (strcmp(symbol, "sysctl") == 0) return (void *)hook_sysctl;
+        if (strcmp(symbol, "sysctlbyname") == 0) return (void *)hook_sysctlbyname;
+        if (strcmp(symbol, "task_get_exception_ports") == 0) return (void *)hook_task_get_exception_ports;
+        if (strcmp(symbol, "stat") == 0) return (void *)hook_stat;
+        if (strcmp(symbol, "lstat") == 0) return (void *)hook_lstat;
+        if (strcmp(symbol, "access") == 0) return (void *)hook_access;
+        if (strcmp(symbol, "fopen") == 0) return (void *)hook_fopen;
+        if (strcmp(symbol, "ptrace") == 0) return (void *)stub_ptrace_noop;
+    }
+    return orig_dlsym ? orig_dlsym(handle, symbol) : NULL;
 }
 
 // ---------------------------------------------------------------------------
