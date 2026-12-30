@@ -1,0 +1,401 @@
+#import "Antiban.h"
+#import "Fishhook.h"
+
+#import <Foundation/Foundation.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach/mach.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <unistd.h>
+
+// ---------------------------------------------------------------------------
+// 1. Self-identity & blocklist for dyld / dladdr / path cloaking
+// ---------------------------------------------------------------------------
+static const void *g_selfHeader = NULL;
+static char g_selfImageName[512] = {0};
+static bool g_il2cppHooked = false;
+
+static const char *kBlockedImageSubstrings[] = {
+    "Substrate", "substrate", "TweakInject", "ElleKit", "ellekit",
+    "libhooker", "Frida", "frida", "cycript", "Veltrix", "veltrix",
+    "FFPanel", "Monite", "Monalisa", "Shadow", "Choicy", "A-Bypass"
+};
+
+static const char *kBlockedJailbreakPaths[] = {
+    "/Applications/Cydia.app",
+    "/Applications/Sileo.app",
+    "/Applications/Zebra.app",
+    "/Applications/Installer.app",
+    "/Applications/MxTube.app",
+    "/Applications/RockApp.app",
+    "/Applications/SBSettings.app",
+    "/Applications/WinterBoard.app",
+    "/Applications/blackra1n.app",
+    "/Applications/FakeCarrier.app",
+    "/Applications/Icy.app",
+    "/Applications/IntelliScreen.app",
+    "/Library/MobileSubstrate",
+    "/var/jb",
+    "/private/var/jb",
+    "/var/lib/apt",
+    "/var/lib/cydia",
+    "/var/cache/apt",
+    "/etc/apt",
+    "/bin/bash",
+    "/usr/sbin/sshd",
+    "/usr/libexec/sftp-server",
+    "/private/var/stash",
+    "/usr/lib/libhooker",
+    "/usr/lib/ellekit"
+};
+
+static bool isBlockedImageName(const char *name) {
+    if (!name) return false;
+    if (g_selfImageName[0] != '\0' && strcmp(name, g_selfImageName) == 0) return true;
+    for (size_t i = 0; i < sizeof(kBlockedImageSubstrings) / sizeof(kBlockedImageSubstrings[0]); i++) {
+        if (strstr(name, kBlockedImageSubstrings[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static bool isBlockedPath(const char *path) {
+    if (!path) return false;
+    for (size_t i = 0; i < sizeof(kBlockedJailbreakPaths) / sizeof(kBlockedJailbreakPaths[0]); i++) {
+        if (strstr(path, kBlockedJailbreakPaths[i]) != NULL) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dyld & dladdr hooks
+// ---------------------------------------------------------------------------
+static uint32_t (*orig_dyld_image_count)(void) = NULL;
+static const char *(*orig_dyld_get_image_name)(uint32_t image_index) = NULL;
+static const struct mach_header *(*orig_dyld_get_image_header)(uint32_t image_index) = NULL;
+static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t image_index) = NULL;
+static void (*orig_dyld_register_func_for_add_image)(void (*func)(const struct mach_header *, intptr_t)) = NULL;
+static int (*orig_dladdr)(const void *addr, Dl_info *info) = NULL;
+
+static uint32_t mapVisibleIndex(uint32_t visible_idx) {
+    if (!orig_dyld_image_count || !orig_dyld_get_image_name) return visible_idx;
+    uint32_t total = orig_dyld_image_count();
+    uint32_t seen = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        const char *name = orig_dyld_get_image_name(i);
+        if (isBlockedImageName(name)) continue;
+        if (seen == visible_idx) return i;
+        seen++;
+    }
+    return total;
+}
+
+static uint32_t hook_dyld_image_count(void) {
+    if (!orig_dyld_image_count || !orig_dyld_get_image_name) return 0;
+    uint32_t total = orig_dyld_image_count();
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < total; i++) {
+        if (!isBlockedImageName(orig_dyld_get_image_name(i))) count++;
+    }
+    return count;
+}
+
+static const char *hook_dyld_get_image_name(uint32_t image_index) {
+    uint32_t real_idx = mapVisibleIndex(image_index);
+    if (!orig_dyld_get_image_name || real_idx >= orig_dyld_image_count()) return NULL;
+    return orig_dyld_get_image_name(real_idx);
+}
+
+static const struct mach_header *hook_dyld_get_image_header(uint32_t image_index) {
+    uint32_t real_idx = mapVisibleIndex(image_index);
+    if (!orig_dyld_get_image_header || real_idx >= orig_dyld_image_count()) return NULL;
+    return orig_dyld_get_image_header(real_idx);
+}
+
+static intptr_t hook_dyld_get_image_vmaddr_slide(uint32_t image_index) {
+    uint32_t real_idx = mapVisibleIndex(image_index);
+    if (!orig_dyld_get_image_vmaddr_slide || real_idx >= orig_dyld_image_count()) return 0;
+    return orig_dyld_get_image_vmaddr_slide(real_idx);
+}
+
+static int hook_dladdr(const void *addr, Dl_info *info) {
+    if (!orig_dladdr) return 0;
+    int res = orig_dladdr(addr, info);
+    if (res != 0 && info) {
+        if ((g_selfHeader && info->dli_fbase == g_selfHeader) ||
+            isBlockedImageName(info->dli_fname)) {
+            memset(info, 0, sizeof(Dl_info));
+            return 0;
+        }
+    }
+    return res;
+}
+
+// Wrap registered add_image callbacks so they never receive blocked images.
+typedef void (*dyld_add_cb_t)(const struct mach_header *, intptr_t);
+static dyld_add_cb_t g_userCallbacks[16] = {0};
+static size_t g_userCallbackCount = 0;
+
+static void filtered_add_image_trampoline(const struct mach_header *mh, intptr_t slide) {
+    Dl_info info;
+    if (orig_dladdr && orig_dladdr(mh, &info) != 0) {
+        if ((g_selfHeader && info.dli_fbase == g_selfHeader) ||
+            isBlockedImageName(info.dli_fname)) {
+            return;
+        }
+    }
+    for (size_t i = 0; i < g_userCallbackCount; i++) {
+        if (g_userCallbacks[i]) g_userCallbacks[i](mh, slide);
+    }
+}
+
+static void hook_dyld_register_func_for_add_image(dyld_add_cb_t func) {
+    if (!func) return;
+    if (g_userCallbackCount < 16) {
+        g_userCallbacks[g_userCallbackCount++] = func;
+        if (g_userCallbackCount == 1 && orig_dyld_register_func_for_add_image) {
+            orig_dyld_register_func_for_add_image(filtered_add_image_trampoline);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Anti-debug & jailbreak path hooks
+// ---------------------------------------------------------------------------
+static int (*orig_sysctl)(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
+static kern_return_t (*orig_task_get_exception_ports)(task_t task, exception_mask_t exception_mask,
+                                                    exception_mask_array_t masks, mach_msg_type_number_t *masksCnt,
+                                                    exception_handler_array_t old_handlers,
+                                                    exception_behavior_array_t old_behaviors,
+                                                    exception_flavor_array_t old_flavors) = NULL;
+static int (*orig_stat)(const char *path, struct stat *buf) = NULL;
+static int (*orig_lstat)(const char *path, struct stat *buf) = NULL;
+static int (*orig_access)(const char *path, int mode) = NULL;
+static FILE *(*orig_fopen)(const char *path, const char *mode) = NULL;
+
+static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int ret = orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && name && namelen >= 4 &&
+        name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID &&
+        oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+        kp->kp_proc.p_flag &= ~P_TRACED;
+        kp->kp_eproc.e_ppid = 1;
+    }
+    return ret;
+}
+
+static kern_return_t hook_task_get_exception_ports(task_t task, exception_mask_t exception_mask,
+                                                   exception_mask_array_t masks, mach_msg_type_number_t *masksCnt,
+                                                   exception_handler_array_t old_handlers,
+                                                   exception_behavior_array_t old_behaviors,
+                                                   exception_flavor_array_t old_flavors) {
+    kern_return_t kr = orig_task_get_exception_ports
+        ? orig_task_get_exception_ports(task, exception_mask, masks, masksCnt, old_handlers, old_behaviors, old_flavors)
+        : KERN_SUCCESS;
+    if (kr == KERN_SUCCESS && masksCnt) {
+        *masksCnt = 0;
+    }
+    return kr;
+}
+
+static int hook_stat(const char *path, struct stat *buf) {
+    if (isBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_stat ? orig_stat(path, buf) : -1;
+}
+
+static int hook_lstat(const char *path, struct stat *buf) {
+    if (isBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_lstat ? orig_lstat(path, buf) : -1;
+}
+
+static int hook_access(const char *path, int mode) {
+    if (isBlockedPath(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return orig_access ? orig_access(path, mode) : -1;
+}
+
+static FILE *hook_fopen(const char *path, const char *mode) {
+    if (isBlockedPath(path)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    return orig_fopen ? orig_fopen(path, mode) : NULL;
+}
+
+// ---------------------------------------------------------------------------
+// 4. IL2CPP Antihack methodPointer patching
+// ---------------------------------------------------------------------------
+typedef void *(*il2cpp_domain_get_t)(void);
+typedef const void **(*il2cpp_domain_get_assemblies_t)(const void *domain, size_t *size);
+typedef const void *(*il2cpp_assembly_get_image_t)(const void *assembly);
+typedef void *(*il2cpp_class_from_name_t)(const void *image, const char *namespaze, const char *name);
+typedef const void *(*il2cpp_class_get_methods_t)(void *klass, void **iter);
+typedef const char *(*il2cpp_method_get_name_t)(const void *method);
+
+// MethodInfo layout in IL2CPP v29/v31 (arm64): first field is methodPointer (void*).
+struct RawMethodInfo {
+    void *methodPointer;
+};
+
+static void stub_ret_void(void) {}
+static bool stub_ret_false(void) { return false; }
+static bool stub_ret_true(void) { return true; }
+static int32_t stub_ret_zero(void) { return 0; }
+
+static void patchClassMethods(void *klass,
+                              il2cpp_class_get_methods_t get_methods,
+                              il2cpp_method_get_name_t get_name,
+                              bool isIntegrityCheck) {
+    if (!klass) return;
+    void *iter = NULL;
+    const void *m = NULL;
+    while ((m = get_methods(klass, &iter)) != NULL) {
+        const char *mname = get_name(m);
+        if (!mname) continue;
+        struct RawMethodInfo *rm = (struct RawMethodInfo *)m;
+        if (!rm->methodPointer) continue;
+
+        // Skip constructors/finalizers so object allocation never crashes.
+        if (strcmp(mname, ".ctor") == 0 || strcmp(mname, ".cctor") == 0 || strcmp(mname, "Finalize") == 0) {
+            continue;
+        }
+
+        if (isIntegrityCheck) {
+            if (strncmp(mname, "Is", 2) == 0 || strncmp(mname, "Verify", 6) == 0 ||
+                strncmp(mname, "Validate", 8) == 0 || strncmp(mname, "Check", 5) == 0) {
+                rm->methodPointer = (void *)stub_ret_true;
+            } else {
+                rm->methodPointer = (void *)stub_ret_void;
+            }
+        } else {
+            if (strstr(mname, "Enabled") != NULL || strstr(mname, "Need") != NULL ||
+                strncmp(mname, "Is", 2) == 0 || strncmp(mname, "Check", 5) == 0) {
+                rm->methodPointer = (void *)stub_ret_false;
+            } else if (strncmp(mname, "Get", 3) == 0) {
+                rm->methodPointer = (void *)stub_ret_zero;
+            } else {
+                rm->methodPointer = (void *)stub_ret_void;
+            }
+        }
+    }
+}
+
+static void applyIl2CppAntiban(void) {
+    if (g_il2cppHooked) return;
+
+    auto domain_get = (il2cpp_domain_get_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get");
+    auto get_assemblies = (il2cpp_domain_get_assemblies_t)dlsym(RTLD_DEFAULT, "il2cpp_domain_get_assemblies");
+    auto get_image = (il2cpp_assembly_get_image_t)dlsym(RTLD_DEFAULT, "il2cpp_assembly_get_image");
+    auto class_from_name = (il2cpp_class_from_name_t)dlsym(RTLD_DEFAULT, "il2cpp_class_from_name");
+    auto get_methods = (il2cpp_class_get_methods_t)dlsym(RTLD_DEFAULT, "il2cpp_class_get_methods");
+    auto get_method_name = (il2cpp_method_get_name_t)dlsym(RTLD_DEFAULT, "il2cpp_method_get_name");
+
+    if (!domain_get || !get_assemblies || !get_image || !class_from_name || !get_methods || !get_method_name) {
+        return;
+    }
+
+    void *domain = domain_get();
+    if (!domain) return;
+
+    size_t count = 0;
+    const void **assemblies = get_assemblies(domain, &count);
+    if (!assemblies || count == 0) return;
+
+    bool patchedAny = false;
+    for (size_t i = 0; i < count; i++) {
+        const void *img = get_image(assemblies[i]);
+        if (!img) continue;
+
+        if (void *c = class_from_name(img, "ffantihack", "AntihackSDKManager")) {
+            patchClassMethods(c, get_methods, get_method_name, false);
+            patchedAny = true;
+        }
+        if (void *c = class_from_name(img, "ffantihack", "GGP")) {
+            patchClassMethods(c, get_methods, get_method_name, false);
+            patchedAny = true;
+        }
+        if (void *c = class_from_name(img, "message", "C2S_RUDP_SendFFANTIHACKInfo_Req")) {
+            patchClassMethods(c, get_methods, get_method_name, false);
+        }
+        if (void *c = class_from_name(img, "message", "C2S_RUDP_FFANTIHACKInfoExtra_Req")) {
+            patchClassMethods(c, get_methods, get_method_name, false);
+        }
+        if (void *c = class_from_name(img, "tcp", "GinClientVerifyAppAttestReq")) {
+            patchClassMethods(c, get_methods, get_method_name, false);
+        }
+        if (void *c = class_from_name(img, "GCommon", "VerInfoIntegrity")) {
+            patchClassMethods(c, get_methods, get_method_name, true);
+        }
+        if (void *c = class_from_name(img, "COW.Gameplay.UGC", "UGCLocalColliderIntegrityValidator")) {
+            patchClassMethods(c, get_methods, get_method_name, true);
+        }
+    }
+
+    if (patchedAny) {
+        g_il2cppHooked = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Public entry & constructor
+// ---------------------------------------------------------------------------
+bool AntibanIsReady(void) {
+    return g_il2cppHooked;
+}
+
+void AntibanInit(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Dl_info selfInfo;
+        if (dladdr((const void *)&AntibanInit, &selfInfo) != 0) {
+            g_selfHeader = selfInfo.dli_fbase;
+            if (selfInfo.dli_fname) {
+                strncpy(g_selfImageName, selfInfo.dli_fname, sizeof(g_selfImageName) - 1);
+            }
+        }
+
+        struct antiban_rebinding rebinds[] = {
+            {"_dyld_image_count", (void *)hook_dyld_image_count, (void **)&orig_dyld_image_count},
+            {"_dyld_get_image_name", (void *)hook_dyld_get_image_name, (void **)&orig_dyld_get_image_name},
+            {"_dyld_get_image_header", (void *)hook_dyld_get_image_header, (void **)&orig_dyld_get_image_header},
+            {"_dyld_get_image_vmaddr_slide", (void *)hook_dyld_get_image_vmaddr_slide, (void **)&orig_dyld_get_image_vmaddr_slide},
+            {"_dyld_register_func_for_add_image", (void *)hook_dyld_register_func_for_add_image, (void **)&orig_dyld_register_func_for_add_image},
+            {"dladdr", (void *)hook_dladdr, (void **)&orig_dladdr},
+            {"sysctl", (void *)hook_sysctl, (void **)&orig_sysctl},
+            {"task_get_exception_ports", (void *)hook_task_get_exception_ports, (void **)&orig_task_get_exception_ports},
+            {"stat", (void *)hook_stat, (void **)&orig_stat},
+            {"lstat", (void *)hook_lstat, (void **)&orig_lstat},
+            {"access", (void *)hook_access, (void **)&orig_access},
+            {"fopen", (void *)hook_fopen, (void **)&orig_fopen}
+        };
+        antiban_rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+
+        // Poll briefly until UnityFramework finishes il2cpp_init, then patch antihack methods.
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            for (int attempt = 0; attempt < 200 && !g_il2cppHooked; attempt++) {
+                applyIl2CppAntiban();
+                if (!g_il2cppHooked) usleep(50000);
+            }
+        });
+    });
+}
+
+__attribute__((constructor))
+static void AntibanAutoStart(void) {
+    AntibanInit();
+}
