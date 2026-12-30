@@ -3,6 +3,7 @@
 
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <mach-o/dyld.h>
@@ -170,6 +171,9 @@ static void hook_dyld_register_func_for_add_image(dyld_add_cb_t func) {
 // 3. Anti-debug & jailbreak path hooks
 // ---------------------------------------------------------------------------
 static int (*orig_sysctl)(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
+static int (*orig_sysctlbyname)(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;
+static const char **(*orig_objc_copyImageNames)(unsigned int *outCount) = NULL;
+static void *(*orig_dlsym)(void *handle, const char *symbol) = NULL;
 static kern_return_t (*orig_task_get_exception_ports)(task_t task, exception_mask_t exception_mask,
                                                     exception_mask_array_t masks, mach_msg_type_number_t *masksCnt,
                                                     exception_handler_array_t old_handlers,
@@ -190,6 +194,70 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
         kp->kp_eproc.e_ppid = 1;
     }
     return ret;
+}
+
+static int hook_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    int ret = orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
+    if (ret == 0 && name && strstr(name, "kern.proc") != NULL &&
+        oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+        kp->kp_proc.p_flag &= ~P_TRACED;
+        kp->kp_eproc.e_ppid = 1;
+    }
+    return ret;
+}
+
+static const char **hook_objc_copyImageNames(unsigned int *outCount) {
+    if (!orig_objc_copyImageNames) {
+        if (outCount) *outCount = 0;
+        return NULL;
+    }
+    unsigned int total = 0;
+    const char **origList = orig_objc_copyImageNames(&total);
+    if (!origList || total == 0) {
+        if (outCount) *outCount = total;
+        return origList;
+    }
+    const char **filtered = (const char **)malloc(sizeof(const char *) * (total + 1));
+    if (!filtered) {
+        if (outCount) *outCount = total;
+        return origList;
+    }
+    unsigned int kept = 0;
+    for (unsigned int i = 0; i < total; i++) {
+        if (!isBlockedImageName(origList[i])) {
+            filtered[kept++] = origList[i];
+        }
+    }
+    filtered[kept] = NULL;
+    free((void *)origList);
+    if (outCount) *outCount = kept;
+    return filtered;
+}
+
+static int stub_ptrace_noop(int request, pid_t pid, caddr_t addr, int data) {
+    return 0;
+}
+
+static void *hook_dlsym(void *handle, const char *symbol) {
+    if (symbol) {
+        if (strcmp(symbol, "_dyld_image_count") == 0) return (void *)hook_dyld_image_count;
+        if (strcmp(symbol, "_dyld_get_image_name") == 0) return (void *)hook_dyld_get_image_name;
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) return (void *)hook_dyld_get_image_header;
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) return (void *)hook_dyld_get_image_vmaddr_slide;
+        if (strcmp(symbol, "_dyld_register_func_for_add_image") == 0) return (void *)hook_dyld_register_func_for_add_image;
+        if (strcmp(symbol, "dladdr") == 0) return (void *)hook_dladdr;
+        if (strcmp(symbol, "objc_copyImageNames") == 0) return (void *)hook_objc_copyImageNames;
+        if (strcmp(symbol, "sysctl") == 0) return (void *)hook_sysctl;
+        if (strcmp(symbol, "sysctlbyname") == 0) return (void *)hook_sysctlbyname;
+        if (strcmp(symbol, "task_get_exception_ports") == 0) return (void *)hook_task_get_exception_ports;
+        if (strcmp(symbol, "stat") == 0) return (void *)hook_stat;
+        if (strcmp(symbol, "lstat") == 0) return (void *)hook_lstat;
+        if (strcmp(symbol, "access") == 0) return (void *)hook_access;
+        if (strcmp(symbol, "fopen") == 0) return (void *)hook_fopen;
+        if (strcmp(symbol, "ptrace") == 0) return (void *)stub_ptrace_noop;
+    }
+    return orig_dlsym ? orig_dlsym(handle, symbol) : NULL;
 }
 
 static kern_return_t hook_task_get_exception_ports(task_t task, exception_mask_t exception_mask,
@@ -404,6 +472,9 @@ void AntibanInit(void) {
         orig_dyld_register_func_for_add_image = (void (*)(void (*)(const struct mach_header *, intptr_t)))dlsym(RTLD_DEFAULT, "_dyld_register_func_for_add_image");
         orig_dladdr = (int (*)(const void *, Dl_info *))dlsym(RTLD_DEFAULT, "dladdr");
         orig_sysctl = (int (*)(int *, u_int, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctl");
+        orig_sysctlbyname = (int (*)(const char *, void *, size_t *, void *, size_t))dlsym(RTLD_DEFAULT, "sysctlbyname");
+        orig_objc_copyImageNames = (const char **(*)(unsigned int *))dlsym(RTLD_DEFAULT, "objc_copyImageNames");
+        orig_dlsym = (void *(*)(void *, const char *))dlsym(RTLD_DEFAULT, "dlsym");
         orig_task_get_exception_ports = (kern_return_t (*)(task_t, exception_mask_t, exception_mask_array_t, mach_msg_type_number_t *, exception_handler_array_t, exception_behavior_array_t, exception_flavor_array_t))dlsym(RTLD_DEFAULT, "task_get_exception_ports");
         orig_stat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "stat");
         orig_lstat = (int (*)(const char *, struct stat *))dlsym(RTLD_DEFAULT, "lstat");
@@ -417,7 +488,10 @@ void AntibanInit(void) {
             {"_dyld_get_image_vmaddr_slide", (void *)hook_dyld_get_image_vmaddr_slide, (void **)&orig_dyld_get_image_vmaddr_slide},
             {"_dyld_register_func_for_add_image", (void *)hook_dyld_register_func_for_add_image, (void **)&orig_dyld_register_func_for_add_image},
             {"dladdr", (void *)hook_dladdr, (void **)&orig_dladdr},
+            {"objc_copyImageNames", (void *)hook_objc_copyImageNames, (void **)&orig_objc_copyImageNames},
+            {"dlsym", (void *)hook_dlsym, (void **)&orig_dlsym},
             {"sysctl", (void *)hook_sysctl, (void **)&orig_sysctl},
+            {"sysctlbyname", (void *)hook_sysctlbyname, (void **)&orig_sysctlbyname},
             {"task_get_exception_ports", (void *)hook_task_get_exception_ports, (void **)&orig_task_get_exception_ports},
             {"stat", (void *)hook_stat, (void **)&orig_stat},
             {"lstat", (void *)hook_lstat, (void **)&orig_lstat},
@@ -426,12 +500,12 @@ void AntibanInit(void) {
         };
         antiban_rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
 
-        // Wait on main queue until UIApplication is active (Unity & il2cpp_init complete), then patch safely.
+        // Poll at 50ms on main queue until UIApplication is active and IL2CPP assemblies are loaded.
         dispatch_async(dispatch_get_main_queue(), ^{
             __block int attempts = 0;
-            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+            [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
                 attempts++;
-                if (g_il2cppHooked || attempts > 60) {
+                if (g_il2cppHooked || attempts > 400) {
                     [timer invalidate];
                     return;
                 }
