@@ -297,6 +297,28 @@ static void patchClassMethods(void *klass,
     }
 }
 
+static void patchNamedMethods(void *klass,
+                              il2cpp_class_get_methods_t get_methods,
+                              il2cpp_method_get_name_t get_name,
+                              const char *const *names,
+                              size_t count,
+                              void *replacement) {
+    if (!klass) return;
+    void *iter = NULL;
+    const void *m = NULL;
+    while ((m = get_methods(klass, &iter)) != NULL) {
+        const char *mname = get_name(m);
+        if (!mname) continue;
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(mname, names[i]) == 0) {
+                struct RawMethodInfo *rm = (struct RawMethodInfo *)m;
+                if (rm->methodPointer) rm->methodPointer = replacement;
+                break;
+            }
+        }
+    }
+}
+
 static void applyIl2CppAntiban(void) {
     if (g_il2cppHooked) return;
 
@@ -320,29 +342,38 @@ static void applyIl2CppAntiban(void) {
     const void **assemblies = get_assemblies(domain, &count);
     if (!assemblies || count == 0) return;
 
-    bool foundEventLogger = false;
+    static const char *kEventLoggerVoid[] = {"LogReportCheat", "LogReportCheatInHistory", "SendEventTypeHackClientFix"};
+    static const char *kLoginBoolFalse[] = {"GetffantihackEnabled", "GetEffectiveffantihackEnabled", "GetffantihackEnabledTempValue"};
+    static const char *kLoginVoid[] = {"ProcessffantihackOpen", "ProcessffantihackGGP"};
+    static const char *kFacadeBoolFalse[] = {"NeedffantihackEmulatorCheck"};
+    static const char *kLadderVoid[] = {"InitAntiHackProtect"};
+
+    bool foundTarget = false;
     for (size_t i = 0; i < count; i++) {
         const void *img = get_image(assemblies[i]);
         if (!img) continue;
 
         if (void *c = class_from_name(img, "COW", "EventLogger")) {
-            foundEventLogger = true;
-            void *iter = NULL;
-            const void *m = NULL;
-            while ((m = get_methods(c, &iter)) != NULL) {
-                const char *mname = get_method_name(m);
-                if (!mname) continue;
-                if (strcmp(mname, "LogReportCheat") == 0 ||
-                    strcmp(mname, "LogReportCheatInHistory") == 0 ||
-                    strcmp(mname, "SendEventTypeHackClientFix") == 0) {
-                    struct RawMethodInfo *rm = (struct RawMethodInfo *)m;
-                    if (rm->methodPointer) rm->methodPointer = (void *)stub_ret_void;
-                }
-            }
+            foundTarget = true;
+            patchNamedMethods(c, get_methods, get_method_name, kEventLoggerVoid, 3, (void *)stub_ret_void);
+        }
+        if (void *c = class_from_name(img, "COW", "UIModelLogin")) {
+            foundTarget = true;
+            patchNamedMethods(c, get_methods, get_method_name, kLoginBoolFalse, 3, (void *)stub_ret_false);
+            patchNamedMethods(c, get_methods, get_method_name, kLoginVoid, 2, (void *)stub_ret_void);
+        }
+        if (void *c = class_from_name(img, "COW", "GameFacade")) {
+            patchNamedMethods(c, get_methods, get_method_name, kFacadeBoolFalse, 1, (void *)stub_ret_false);
+        }
+        if (void *c = class_from_name(img, "COW", "UIHudLadderMatchResultController")) {
+            patchNamedMethods(c, get_methods, get_method_name, kLadderVoid, 1, (void *)stub_ret_void);
+        }
+        if (void *c = class_from_name(img, "COW", "UIHudLadderMatchResult_2027Controller")) {
+            patchNamedMethods(c, get_methods, get_method_name, kLadderVoid, 1, (void *)stub_ret_void);
         }
     }
 
-    if (foundEventLogger) {
+    if (foundTarget) {
         g_il2cppHooked = true;
     }
 }
